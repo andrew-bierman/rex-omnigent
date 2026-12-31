@@ -24,10 +24,13 @@ Run `enable` again after an upgrade. `disable` removes the service.
 
 ## Turning it off
 
+Use the Rex action "Omnigent: Session Tabs Off" (after `rex config reload`), or the script, which is not put on `PATH`:
+
 ```sh
-rex-omnigent off      # or the Rex action "Omnigent: Session Tabs Off"
-rex-omnigent on
-rex-omnigent status
+tool=~/.local/share/rex/plugins/andrew-bierman/rex-omnigent/bin/rex-omnigent
+$tool off
+$tool on
+$tool status
 ```
 
 Sessions started while it is off do not get a tab later. No keys are bound.
