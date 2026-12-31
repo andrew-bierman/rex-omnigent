@@ -16,7 +16,7 @@ loader.exec_module(ro)
 
 
 def session(i, created=1000, **extra):
-    return {"id": i, "created_at": created, "runner_id": "r-" + i, **extra}
+    return {"id": i, "created": created, **extra}
 
 
 class Watch(unittest.TestCase):
@@ -27,12 +27,8 @@ class Watch(unittest.TestCase):
         ro.title = lambda url, s: s["id"]
         ro.open_tab = lambda i, label: self.opened.append(i) or {"session": "s", "block": i}
         ro.close_tab = lambda tab: self.closed.append(tab["block"])
-        ro.get = self.missing
         if os.path.exists(ro.OFF_FILE):
             os.unlink(ro.OFF_FILE)
-
-    def missing(self, url, path):
-        raise ro.Gone(path)
 
     def poll(self, state, now=1010):
         return ro.poll("u", state, now)

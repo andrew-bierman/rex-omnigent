@@ -19,8 +19,6 @@ import shutil
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 
 HOME = os.path.expanduser("~")
 STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or f"{HOME}/.local/state", "rex-omnigent")
@@ -30,10 +28,6 @@ INTERVAL = float(os.environ.get("REX_OMNIGENT_INTERVAL", "5"))
 FRESH = 600          # a session first noticed this long after its creation gets no tab
 OFFLINE_POLLS = 12   # polls with the runner offline before its tab is closed
 UNIT = f"{HOME}/.config/systemd/user/rex-omnigent.service"
-
-
-class Gone(Exception):
-    pass
 
 
 def tool(name, *fallbacks):
@@ -58,42 +52,31 @@ def server_url():
     return url.rstrip("/")
 
 
-def get(url, path):
-    try:
-        with urllib.request.urlopen(url + path, timeout=15) as r:
-            return json.load(r)
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            raise Gone(path)
-        raise
+# Everything about the server comes from omnigent-tui's `list` and `open` commands.
+
+def omnigent_tui():
+    return tool("omnigent-tui", f"{HOME}/.local/bin/omnigent-tui")
+
+
+def listing(url, *args):
+    p = subprocess.run([omnigent_tui(), "list", "--json", *args, "--server", url],
+                       capture_output=True, text=True, timeout=60)
+    if p.returncode:
+        raise OSError(f"omnigent-tui list: {(p.stderr or p.stdout).strip()}")
+    return json.loads(p.stdout)
 
 
 def sessions(url):
-    found, after = [], ""
-    while True:
-        page = get(url, f"/v1/sessions?limit=100{after}")
-        found += page["data"]
-        if not page.get("has_more"):
-            return found
-        after = f"&after={page['last_id']}"
+    return listing(url)
 
 
 def runner_online(url, session):
-    runner = session.get("runner_id")
-    if not runner:
-        return False
-    try:
-        return bool(get(url, f"/v1/runners/{runner}/status").get("online"))
-    except Gone:
-        return False
+    found = listing(url, "--running", session["id"])
+    return bool(found and found[0].get("running"))
 
 
 def title(url, session):
-    try:
-        hosts = {h["host_id"]: h["name"] for h in get(url, "/v1/hosts")["hosts"]}
-    except (OSError, Gone):
-        hosts = {}
-    host = hosts.get(session.get("host_id"), "").removesuffix(".local")
+    host = (session.get("host") or "").removesuffix(".local")
     name = session.get("title") or session["id"][:8]
     return f"{name} · {host}"[:128] if host else name[:128]
 
@@ -161,9 +144,9 @@ def poll(url, state, now=None):
         return state
     seen = state["seen"]
     for i, s in current.items():
-        if i in seen or s.get("archived"):
+        if i in seen:
             continue
-        if paused or now - s["created_at"] > FRESH:
+        if paused or now - s["created"] > FRESH:
             seen[i] = None
         elif runner_online(url, s):  # else: still starting, look again next poll
             seen[i] = open_tab(i, title(url, s))
@@ -175,12 +158,7 @@ def poll(url, state, now=None):
         if not tab or paused:
             continue
         s = current.get(i)
-        if s is None:
-            try:
-                s = get(url, f"/v1/sessions/{i}")
-            except Gone:
-                s = None
-        ended = s is None or s.get("archived")
+        ended = s is None  # archived and deleted sessions are not listed
         if not ended:
             tab["offline"] = 0 if runner_online(url, s) else tab.get("offline", 0) + 1
             ended = tab["offline"] >= OFFLINE_POLLS
@@ -209,7 +187,7 @@ def watch(forever=True):
     while True:
         try:
             state = poll(url, state)
-        except (OSError, ValueError, KeyError, subprocess.TimeoutExpired, Gone) as e:
+        except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as e:
             print(f"rex-omnigent: {e}", file=sys.stderr, flush=True)
             state = load_state()
         if not forever:
@@ -220,22 +198,10 @@ def watch(forever=True):
 # -- the tab -----------------------------------------------------------------
 
 def view(session_id):
-    url = server_url()
-    try:
-        session = get(url, f"/v1/sessions/{session_id}")
-    except Gone:
-        return
-    # `resume` relaunches a session whose runner is offline on THIS machine,
-    # moving it here. Only join one that is running; this also covers Rex
-    # re-running this command when it restores a tab.
-    if session.get("archived") or not runner_online(url, session):
-        return
-    local = session.get("workspace") or ""
-    os.chdir(local if os.path.isdir(local) else HOME)
-    omni = tool("omni", f"{HOME}/.local/share/mise/shims/omni", f"{HOME}/.local/bin/omni")
-    # `attach` refuses terminal-native sessions (claude, codex, ...).
-    verb = "resume" if (session.get("labels") or {}).get("omnigent.wrapper") else "attach"
-    os.execv(omni, [omni, verb, session_id, "--server", url])
+    # `resume` restarts a stopped session on THIS machine, moving it here. `--only-running` joins
+    # one only while it runs; this also covers Rex re-running this command when it restores a tab.
+    tui = omnigent_tui()
+    os.execv(tui, [tui, "open", session_id, "--only-running", "--server", server_url()])
 
 
 # -- service and switch ------------------------------------------------------

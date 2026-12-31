@@ -6,7 +6,7 @@ Each tab runs `omni resume <id>`, so it shows the agent's own terminal and you c
 
 ## Install
 
-Run it on **one** machine, the one whose Rex you look at. It needs Rex, Omnigent 0.27.0 already pointed at your server (`omni config set --global server=URL`), that machine joined as a host, Python 3 and systemd.
+Run it on **one** machine, the one whose Rex you look at. It needs Rex, Omnigent 0.27.0 already pointed at your server (`omni config set --global server=URL`), that machine joined as a host, [omnigent-tui](https://github.com/andrew-bierman/omnigent-tui) 0.9.1 or newer, Python 3 and systemd.
 
 With [Amber](https://github.com/rawnly/amber), add to your plugin list:
 
