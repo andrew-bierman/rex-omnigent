@@ -1,0 +1,323 @@
+#!/usr/bin/env python3
+"""Open a Rex tab for every new Omnigent session.
+
+  rex-omnigent run               watch the server (what the service runs)
+  rex-omnigent once              one poll, then exit
+  rex-omnigent view ID           what a tab runs: join one session, if it is safe to
+  rex-omnigent on|off|toggle     pause or resume opening tabs
+  rex-omnigent status
+  rex-omnigent enable|disable    install or remove the systemd user service
+
+Tabs open in the Rex session "omnigent" (REX_OMNIGENT_TABS) and never take focus.
+The server is REX_OMNIGENT_SERVER, else `server:` in ~/.omnigent/config.yaml.
+"""
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+HOME = os.path.expanduser("~")
+STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or f"{HOME}/.local/state", "rex-omnigent")
+OFF_FILE = os.path.join(STATE_DIR, "off")
+TABS = os.environ.get("REX_OMNIGENT_TABS", "omnigent")
+INTERVAL = float(os.environ.get("REX_OMNIGENT_INTERVAL", "5"))
+FRESH = 600          # a session first noticed this long after its creation gets no tab
+OFFLINE_POLLS = 12   # polls with the runner offline before its tab is closed
+UNIT = f"{HOME}/.config/systemd/user/rex-omnigent.service"
+
+
+class Gone(Exception):
+    pass
+
+
+def tool(name, *fallbacks):
+    found = shutil.which(name) or next((p for p in fallbacks if os.access(p, os.X_OK)), None)
+    if not found:
+        raise SystemExit(f"rex-omnigent: {name} not found")
+    return found
+
+
+def server_url():
+    url = os.environ.get("REX_OMNIGENT_SERVER")
+    if not url:
+        config = os.path.join(os.environ.get("OMNIGENT_CONFIG_HOME") or f"{HOME}/.omnigent", "config.yaml")
+        try:
+            with open(config) as f:
+                match = re.search(r"^server:\s*['\"]?([^\s'\"]+)", f.read(), re.M)
+            url = match and match.group(1)
+        except OSError:
+            pass
+    if not url:
+        raise SystemExit("rex-omnigent: no server; set REX_OMNIGENT_SERVER or run `omni config set --global server=URL`")
+    return url.rstrip("/")
+
+
+def get(url, path):
+    try:
+        with urllib.request.urlopen(url + path, timeout=15) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            raise Gone(path)
+        raise
+
+
+def sessions(url):
+    found, after = [], ""
+    while True:
+        page = get(url, f"/v1/sessions?limit=100{after}")
+        found += page["data"]
+        if not page.get("has_more"):
+            return found
+        after = f"&after={page['last_id']}"
+
+
+def runner_online(url, session):
+    runner = session.get("runner_id")
+    if not runner:
+        return False
+    try:
+        return bool(get(url, f"/v1/runners/{runner}/status").get("online"))
+    except Gone:
+        return False
+
+
+def title(url, session):
+    try:
+        hosts = {h["host_id"]: h["name"] for h in get(url, "/v1/hosts")["hosts"]}
+    except (OSError, Gone):
+        hosts = {}
+    host = hosts.get(session.get("host_id"), "").removesuffix(".local")
+    name = session.get("title") or session["id"][:8]
+    return f"{name} · {host}"[:128] if host else name[:128]
+
+
+# -- Rex ---------------------------------------------------------------------
+
+def rex(*args):
+    p = subprocess.run([tool("rex", f"{HOME}/.local/bin/rex"), "--autostart=false", *args],
+                       capture_output=True, text=True, timeout=30)
+    if p.returncode:
+        raise OSError(f"rex {args[0]}: {(p.stderr or p.stdout).strip()}")
+    return json.loads(p.stdout) if p.stdout.strip() else {}
+
+
+def open_tab(session_id, label):
+    """Create the tab without focusing it. Returns where it is."""
+    block = {"flavor": "com.superlogical.terminal.shell", "label": label, "options": {
+        "command": [sys.executable, os.path.realpath(__file__), "view", session_id],
+        # Close when the viewer exits, even at once: no dead tabs.
+        "exit": {"on_completion": True, "quick_exit_threshold_ms": 0},
+    }}
+    window = {"window_label": label, "layout": {"block": block}}
+    tabs = next((s["session_id"] for s in rex("ls", "--json").get("sessions", []) if s.get("label") == TABS), None)
+    if tabs:
+        made = rex("api", "call", "session.new_window", json.dumps({"session_id": tabs, "focus": False, **window}))
+    else:
+        created = rex("api", "call", "session.create", json.dumps({"label": TABS, "initial_windows": [window]}))
+        tabs, made = created["session_id"], created["initial_windows"][0]
+    return {"session": tabs, "block": made["block_ids"][0]}
+
+
+def close_tab(tab):
+    try:
+        rex("block", "close", "-s", tab["session"], tab["block"])
+    except OSError:
+        pass  # already closed by the viewer exiting, or by the user
+
+
+# -- watching ----------------------------------------------------------------
+
+def load_state():
+    try:
+        with open(f"{STATE_DIR}/state.json") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def save_state(state):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(f"{STATE_DIR}/state.tmp", "w") as f:
+        json.dump(state, f)
+    os.replace(f"{STATE_DIR}/state.tmp", f"{STATE_DIR}/state.json")
+
+
+def poll(url, state, now=None):
+    """One pass. `seen` maps a session id to its tab, or to null if it never gets one."""
+    now = now or time.time()
+    current = {s["id"]: s for s in sessions(url)}
+    paused = os.path.exists(OFF_FILE)
+    if state is None or state.get("server") != url:
+        # First run against this server: the backlog gets no tabs.
+        state = {"server": url, "seen": {i: None for i in current}}
+        save_state(state)
+        return state
+    seen = state["seen"]
+    for i, s in current.items():
+        if i in seen or s.get("archived"):
+            continue
+        if paused or now - s["created_at"] > FRESH:
+            seen[i] = None
+        elif runner_online(url, s):  # else: still starting, look again next poll
+            seen[i] = open_tab(i, title(url, s))
+            print(f"opened a tab for {i}", flush=True)
+        else:
+            continue
+        save_state(state)
+    for i, tab in list(seen.items()):
+        if not tab or paused:
+            continue
+        s = current.get(i)
+        if s is None:
+            try:
+                s = get(url, f"/v1/sessions/{i}")
+            except Gone:
+                s = None
+        ended = s is None or s.get("archived")
+        if not ended:
+            tab["offline"] = 0 if runner_online(url, s) else tab.get("offline", 0) + 1
+            ended = tab["offline"] >= OFFLINE_POLLS
+        if ended:
+            close_tab(tab)
+            seen[i] = None
+            print(f"closed the tab for ended session {i}", flush=True)
+    save_state(state)
+    return state
+
+
+def lock():
+    os.makedirs(STATE_DIR, exist_ok=True)
+    handle = open(f"{STATE_DIR}/lock", "w")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise SystemExit("rex-omnigent: a watcher is already running")
+    return handle
+
+
+def watch(forever=True):
+    held = lock()  # noqa: F841 - held until exit
+    url = server_url()
+    state = load_state()
+    while True:
+        try:
+            state = poll(url, state)
+        except (OSError, ValueError, KeyError, subprocess.TimeoutExpired, Gone) as e:
+            print(f"rex-omnigent: {e}", file=sys.stderr, flush=True)
+            state = load_state()
+        if not forever:
+            return
+        time.sleep(INTERVAL)
+
+
+# -- the tab -----------------------------------------------------------------
+
+def view(session_id):
+    url = server_url()
+    try:
+        session = get(url, f"/v1/sessions/{session_id}")
+    except Gone:
+        return
+    # `resume` relaunches a session whose runner is offline on THIS machine,
+    # moving it here. Only join one that is running; this also covers Rex
+    # re-running this command when it restores a tab.
+    if session.get("archived") or not runner_online(url, session):
+        return
+    local = session.get("workspace") or ""
+    os.chdir(local if os.path.isdir(local) else HOME)
+    omni = tool("omni", f"{HOME}/.local/share/mise/shims/omni", f"{HOME}/.local/bin/omni")
+    # `attach` refuses terminal-native sessions (claude, codex, ...).
+    verb = "resume" if (session.get("labels") or {}).get("omnigent.wrapper") else "attach"
+    os.execv(omni, [omni, verb, session_id, "--server", url])
+
+
+# -- service and switch ------------------------------------------------------
+
+def systemctl(*args):
+    return subprocess.run(["systemctl", "--user", *args], check=False).returncode
+
+
+def enable():
+    path = f"{HOME}/.local/share/mise/shims:{HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin"
+    script = os.path.realpath(__file__)
+    with open(script, "rb") as f:
+        import hashlib
+        digest = hashlib.sha256(f.read()).hexdigest()[:12]
+    unit = f"""[Unit]
+Description=A Rex tab for every new Omnigent session (rex-omnigent {digest})
+After=omnigent-server.service rex.service
+
+[Service]
+Environment="PATH={path}"
+ExecStart={sys.executable} {script} run
+Restart=always
+RestartSec=10s
+
+[Install]
+WantedBy=default.target
+"""
+    old = None
+    if os.path.exists(UNIT):
+        with open(UNIT) as f:
+            old = f.read()
+    os.makedirs(os.path.dirname(UNIT), exist_ok=True)
+    with open(UNIT, "w") as f:
+        f.write(unit)
+    systemctl("daemon-reload")
+    systemctl("enable", "--quiet", "rex-omnigent")
+    if old != unit or systemctl("is-active", "--quiet", "rex-omnigent"):
+        systemctl("restart", "rex-omnigent")
+
+
+def disable():
+    systemctl("disable", "--now", "--quiet", "rex-omnigent")
+    if os.path.exists(UNIT):
+        os.unlink(UNIT)
+    systemctl("daemon-reload")
+
+
+def switch(on):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    if on and os.path.exists(OFF_FILE):
+        os.unlink(OFF_FILE)
+    elif not on:
+        open(OFF_FILE, "w").close()
+    print("rex-omnigent: tabs " + ("on" if on else "off"))
+
+
+def main(argv):
+    command, rest = (argv[0], argv[1:]) if argv else ("status", [])
+    if command == "run":
+        watch()
+    elif command == "once":
+        watch(forever=False)
+    elif command == "view" and rest:
+        view(rest[0])
+    elif command in ("on", "off"):
+        switch(command == "on")
+    elif command == "toggle":
+        switch(os.path.exists(OFF_FILE))
+    elif command == "enable":
+        enable()
+    elif command == "disable":
+        disable()
+    elif command == "status":
+        state = load_state() or {"seen": {}}
+        print(f"tabs: {'off' if os.path.exists(OFF_FILE) else 'on'}")
+        print(f"server: {server_url()}")
+        print(f"open: {sum(1 for t in state['seen'].values() if t)} of {len(state['seen'])} sessions seen")
+    else:
+        sys.stderr.write(__doc__)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

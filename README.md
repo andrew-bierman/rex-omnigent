@@ -1,33 +1,62 @@
 # rex-omnigent
 
-Run [Omnigent](https://github.com/omnigent-ai/omnigent)'s native harnesses in [Rex](https://www.superlogical.com/rex) terminals instead of tmux, so every agent is a Rex terminal you can open, watch and type into from any Rex client.
+A [Rex](https://www.superlogical.com/rex) tab for every new [Omnigent](https://github.com/omnigent-ai/omnigent) session, on any of your Omnigent hosts.
 
-**Status: spike.** Verified with `claude-native` on Omnigent 0.27.0 and Rex 1.0.1. Do not point your real Omnigent host at it yet. See [docs/DESIGN.md](docs/DESIGN.md) for what is missing.
+Each tab runs `omni resume <id>`, so it shows the agent's own terminal and you can type into it. Tabs open in a Rex session named `omnigent` and never take focus.
 
-## How it works
+## Install
 
-Omnigent has no terminal-backend plugin point, but it reaches tmux only as a `tmux` command on `PATH`, against a private socket. `shim/tmux` is that command, backed by Rex. Omnigent itself is unchanged.
+Run it on **one** machine, the one whose Rex you look at. It needs Rex, Omnigent 0.27.0 already pointed at your server (`omni config set --global server=URL`), that machine joined as a host, Python 3 and systemd.
 
-- Each Omnigent terminal is one Rex terminal in the Rex session `omnigent`.
-- The web terminal and CLI attach are served through [`rex-attach`](https://github.com/andrew-bierman/rex-tui).
+With [Amber](https://github.com/rawnly/amber), add to your plugin list:
 
-## Try it
-
-Use a private Omnigent server and data directory, so your real one is not involved:
-
-```sh
-export OMNIGENT_DATA_DIR=$HOME/.cache/rex-omnigent/priv/data
-export OMNIGENT_CONFIG_HOME=$HOME/.cache/rex-omnigent/priv/config
-omni server --port 6799 --no-open                                   # pane 1
-PATH="$PWD/shim:$PATH" omni host --server http://127.0.0.1:6799     # pane 2
+```lua
+{ "andrew-bierman/rex-omnigent", main = "rex_omnigent", version = "v0.1.0" },
 ```
 
-Put the shim on the host daemon's `PATH` only. Never install it as your `tmux`.
+then start the watcher once:
 
-Requires `rex` and `rex-attach` in `~/.local/bin` (override with `REX_BIN`, `REX_ATTACH_BIN`), and Python 3.
+```sh
+~/.local/share/rex/plugins/andrew-bierman/rex-omnigent/bin/rex-omnigent enable
+```
 
-## Test
+Run `enable` again after an upgrade. `disable` removes the service.
 
-`tests/smoke.sh` runs the shim against your local Rex server in a throwaway session and removes it afterwards. It does not need Omnigent.
+## Turning it off
 
-The shim logs each call to `~/.cache/rex-omnigent/shim.log`; a line with `UNSUPPORTED` names a tmux command it ignored.
+```sh
+rex-omnigent off      # or the Rex action "Omnigent: Session Tabs Off"
+rex-omnigent on
+rex-omnigent status
+```
+
+Sessions started while it is off do not get a tab later. No keys are bound.
+
+## What it does
+
+| Case | Result |
+| --- | --- |
+| First start | Existing sessions get no tab |
+| New session, any host | One tab, once its runner is online |
+| You close a tab | The agent keeps running; the tab does not come back |
+| Watcher or machine restarts | No duplicate tabs |
+| Session stopped, deleted or archived | Its tab closes |
+| Session first seen more than 10 minutes after creation | No tab |
+
+A tab only ever joins a session whose runner is online. `omni resume` on an offline session would restart it on this machine, so the tab exits instead.
+
+## Settings
+
+Environment variables for the service: `REX_OMNIGENT_SERVER` (default: Omnigent's configured server), `REX_OMNIGENT_TABS` (Rex session name, default `omnigent`), `REX_OMNIGENT_INTERVAL` (seconds, default 5).
+
+## Limits
+
+- Linux only as a service. `rex-omnigent run` itself has no Linux dependency.
+- A server that needs a password or OIDC login is not supported; identity from `tailscale serve` or a local single-user server is.
+- Sessions you start from a terminal get a tab too.
+
+Running Omnigent's harnesses inside Rex instead of tmux is a separate thing; an early spike of it is on the `spike/tmux-shim` branch.
+
+## Develop
+
+`python3 -B tests/test_watch.py`
