@@ -1,0 +1,488 @@
+#!/usr/bin/env python3
+"""tmux look-alike backed by Rex, for Omnigent's native harnesses. SPIKE.
+
+Put this directory first on the PATH of an Omnigent host daemon (and nothing
+else). Each tmux "session" on a private socket becomes one Rex terminal in the
+Rex session "omnigent", so you can see and drive it from any Rex client.
+Only the subcommands Omnigent 0.27.0 uses are implemented; anything else is
+logged to $REX_OMNIGENT_LOG and ignored.
+"""
+import fcntl
+import json
+import os
+import pty
+import re
+import select
+import struct
+import subprocess
+import sys
+import termios
+import time
+
+REX = os.environ.get("REX_BIN") or os.path.expanduser("~/.local/bin/rex")
+REX_ATTACH = os.environ.get("REX_ATTACH_BIN") or os.path.expanduser("~/.local/bin/rex-attach")
+SESSION = os.environ.get("REX_OMNIGENT_SESSION", "omnigent")
+LOG = os.environ.get("REX_OMNIGENT_LOG")
+SHELL_FLAVOR = "com.superlogical.terminal.shell"
+
+
+class TmuxError(Exception):
+    pass
+
+
+def log(*a):
+    # SPIKE: Omnigent's runner strips these variables, so default to a fixed file.
+    path = LOG or os.path.expanduser("~/.cache/rex-omnigent/shim.log")
+    if os.path.isdir(os.path.dirname(path)):
+        with open(path, "a") as f:
+            f.write(f"{time.time():.3f} {os.getpid()} {' '.join(map(str, a))}\n")
+
+
+def rex(*args):
+    p = subprocess.run([REX, *args], capture_output=True, text=True, timeout=20)
+    if p.returncode:
+        raise TmuxError((p.stderr or p.stdout).strip())
+    return json.loads(p.stdout) if p.stdout.strip() else {}
+
+
+def api(method, params):
+    return rex("api", "call", method, json.dumps(params))
+
+
+def session_id():
+    for s in rex("ls", "--json").get("sessions", []):
+        if s.get("label") == SESSION:
+            return s["session_id"]
+    return rex("new", SESSION, "--json")["session_id"]
+
+
+# -- state: one JSON file beside the tmux socket -----------------------------
+
+def state_path(sock):
+    return sock + ".rex.json"
+
+
+def load(sock):
+    try:
+        with open(state_path(sock)) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {"panes": {}, "options": {}, "buffers": {}}
+
+
+def save(sock, st):
+    fd = os.open(state_path(sock) + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(st, f)
+    os.replace(state_path(sock) + ".tmp", state_path(sock))
+
+
+def pane(st, target):
+    name = (target or "").lstrip("=").split(":")[0]
+    if not name and len(st["panes"]) == 1:
+        return next(iter(st["panes"].values()))
+    if name in st["panes"]:
+        return st["panes"][name]
+    raise TmuxError(f"can't find session: {name}")
+
+
+def method(p, name, args=None):
+    try:
+        return api("block.method", {**p, "method": name, "args": args or {}})
+    except TmuxError as e:
+        if "not found" in str(e) or "not_found" in str(e):
+            raise TmuxError("can't find pane: terminal is gone")
+        raise
+
+
+# -- option parsing ----------------------------------------------------------
+
+def getopt(args, with_value):
+    """tmux-style flags: clustered booleans, valued flags, then operands."""
+    flags, i = {}, 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            i += 1
+            break
+        if len(a) < 2 or a[0] != "-":
+            break
+        for j in range(1, len(a)):
+            c = a[j]
+            if c in with_value:
+                v = a[j + 1:]
+                if not v:
+                    i += 1
+                    v = args[i]
+                flags.setdefault(c, []).append(v)
+                break
+            flags[c] = True
+        i += 1
+    return flags, args[i:]
+
+
+def one(flags, c, default=None):
+    return flags[c][-1] if c in flags else default
+
+
+# -- screen ------------------------------------------------------------------
+
+ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][0-9A-Za-z]|[@-Z\\-_])")
+
+
+def screen_lines(p, escapes, join, history):
+    """Rows as `capture-pane -p` prints them. The VT dump keeps blank rows."""
+    raw = method(p, "format", {"format": "vt", "unwrap": join, "trim": True})
+    text = raw.get("content", "")
+    lines = text.replace("\r\n", "\n").split("\n")
+    if not escapes:
+        lines = [ANSI.sub("", ln).replace("\r", "") for ln in lines]
+    if not history:
+        rows = method(p, "size")["rows"]
+        lines = lines[-rows:]
+    return lines
+
+
+def pane_fields(st, p, target):
+    size = method(p, "size")
+    proc = method(p, "process")
+    modes = method(p, "modes")
+    on = {m["name"] for m in modes.get("modes") or [] if m["set"]}
+    last = proc.get("last_exit")
+    child = proc.get("child") or {}
+    flag = lambda name: "1" if name in on else "0"
+    f = {
+        "pane_dead": "1" if last else "0",
+        "pane_dead_status": str(last["exit_code"]) if last and last["exit_code"] >= 0 else "",
+        "pane_dead_signal": "",
+        "pane_pid": str(child.get("pid", "")),
+        "window_width": str(size["columns"]), "pane_width": str(size["columns"]),
+        "window_height": str(size["rows"]), "pane_height": str(size["rows"]),
+        "window-size": "manual",
+        "alternate_on": "1" if modes.get("screen") == "alternate" else "0",
+        "cursor_flag": flag("cursor_visible"),
+        "mouse_standard_flag": flag("mouse_event_normal"),
+        "mouse_button_flag": flag("mouse_event_button"),
+        "mouse_all_flag": flag("mouse_event_any"),
+        "mouse_sgr_flag": flag("mouse_format_sgr"),
+        "mouse_utf8_flag": flag("mouse_format_utf8"),
+        "keypad_cursor_flag": flag("cursor_keys"),
+        "bracket_paste_flag": flag("bracketed_paste"),
+        "history_size": "0",
+        "history_limit": st["options"].get("history-limit", "50000"),
+        "cursor_x": "0", "cursor_y": "0",
+    }
+    vt = method(p, "format", {"format": "vt", "extra_cursor": True}).get("content", "")
+    cups = re.findall(r"\x1b\[(\d+);(\d+)H", vt[-200:])
+    if cups:
+        f["cursor_y"], f["cursor_x"] = (str(int(v) - 1) for v in cups[-1])
+    return f
+
+
+def expand(fmt, fields):
+    return re.sub(r"#\{([^}]*)\}", lambda m: fields.get(m.group(1), ""), fmt)
+
+
+# -- keys --------------------------------------------------------------------
+
+KEYS = {
+    "Enter": "\r", "Escape": "\x1b", "Tab": "\t", "BTab": "\x1b[Z", "Space": " ",
+    "BSpace": "\x7f", "DC": "\x1b[3~", "Up": "\x1b[A", "Down": "\x1b[B",
+    "Right": "\x1b[C", "Left": "\x1b[D", "Home": "\x1b[1~", "End": "\x1b[4~",
+    "PageUp": "\x1b[5~", "PPage": "\x1b[5~", "PageDown": "\x1b[6~", "NPage": "\x1b[6~",
+}
+
+
+def key(name, application_cursor=False):
+    if application_cursor and name in ("Up", "Down", "Right", "Left"):
+        return KEYS[name].replace("[", "O")
+    if name in KEYS:
+        return KEYS[name]
+    if len(name) > 2 and name[:2] == "C-":
+        rest = key(name[2:])
+        if len(rest) == 1:
+            return "\x00" if rest == " " else chr(ord(rest.upper()) & 0x1F)
+    if len(name) > 2 and name[:2] == "M-":
+        return "\x1b" + key(name[2:])
+    return name
+
+
+# -- commands ----------------------------------------------------------------
+
+def new_session(sock, st, args):
+    flags, cmd = getopt(args, "scxyenFt")
+    name = one(flags, "s", "0")
+    if name in st["panes"]:
+        raise TmuxError(f"duplicate session: {name}")
+    if len(cmd) == 1:
+        cmd = ["/bin/sh", "-c", cmd[0]]
+    env = dict(os.environ)
+    for kv in flags.get("e", []):
+        k, _, v = kv.partition("=")
+        env[k] = v
+    env.pop("TMUX", None)
+    cwd = expand(one(flags, "c") or os.getcwd(), st["options"])
+    # The environment may hold credentials: hand it over in a private one-shot
+    # file, not through Rex block options, which Rex saves with the terminal.
+    spec = f"{sock}.{os.getpid()}.spawn"
+    with os.fdopen(os.open(spec, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+        json.dump({"env": env, "argv": cmd or [env.get("SHELL", "/bin/sh")], "cwd": cwd}, f)
+    sid = session_id()
+    label = f"{name} {os.path.basename(os.path.dirname(sock))[-12:]}"
+    made = api("session.new_window", {
+        "session_id": sid, "focus": False, "window_label": label[:128],
+        "layout": {"block": {"flavor": SHELL_FLAVOR, "label": label[:128], "options": {
+            "shell": "none", "cwd": cwd,
+            "command": [sys.executable, os.path.realpath(__file__), "__exec", spec],
+            "size": {"columns": int(one(flags, "x", 200)), "rows": int(one(flags, "y", 50))},
+            "exit": {"on_completion": False},
+        }}},
+    })
+    st["panes"][name] = {"session_id": sid, "block_id": made["block_ids"][0]}
+    save(sock, st)
+    if not os.path.exists(sock):
+        os.close(os.open(sock, os.O_WRONLY | os.O_CREAT, 0o600))
+
+
+def exec_spec(path):
+    with open(path) as f:
+        spec = json.load(f)
+    os.unlink(path)
+    env = spec["env"]
+    # Keep what describes the terminal we are actually in.
+    for k in ("TERM", "COLORTERM", "TERMINFO", "TERMINFO_DIRS"):
+        if k in os.environ:
+            env[k] = os.environ[k]
+    env.update({k: v for k, v in os.environ.items() if k.startswith("REX_")})
+    # An agent's own `tmux` must be the real one, not this shim.
+    here = os.path.dirname(os.path.realpath(__file__))
+    env["PATH"] = os.pathsep.join(
+        d for d in env.get("PATH", "").split(os.pathsep) if os.path.realpath(d) != here)
+    os.chdir(spec["cwd"])
+    os.execvpe(spec["argv"][0], spec["argv"], env)
+
+
+def run_command(sock, argv, out):
+    cmd, args = argv[0], argv[1:]
+    st = load(sock)
+    if cmd in ("new-session", "new"):
+        return new_session(sock, st, args)
+    if cmd in ("set-option", "set", "set-window-option", "setw"):
+        flags, rest = getopt(args, "t")
+        if rest:
+            if "u" in flags:
+                st["options"].pop(rest[0], None)
+            else:
+                st["options"][rest[0]] = rest[1] if len(rest) > 1 else "on"
+            save(sock, st)
+        return
+    if cmd in ("show-options", "show", "show-option", "show-window-options"):
+        flags, rest = getopt(args, "t")
+        if rest and rest[0] in st["options"]:
+            v = st["options"][rest[0]]
+            out.append(v if "v" in flags else f"{rest[0]} {v}")
+        return
+    if cmd in ("set-hook", "bind-key", "bind", "unbind-key", "set-environment", "copy-mode",
+               "wait-for", "source-file", "refresh-client", "select-pane", "select-window",
+               "start-server", "list-clients"):
+        return
+    if cmd == "kill-server":
+        for p in st["panes"].values():
+            _close(p)
+        st["panes"] = {}
+        return save(sock, st)
+    flags, rest = getopt(args, {"capture-pane": "tSEb", "send-keys": "tNc", "load-buffer": "b",
+                                "set-buffer": "bt", "paste-buffer": "tbs", "delete-buffer": "b",
+                                "display-message": "tFc", "list-panes": "tFf",
+                                "list-sessions": "Ff", "resize-window": "txy",
+                                "resize-pane": "txy"}.get(cmd, "t"))
+    if cmd in ("load-buffer", "set-buffer"):
+        name = one(flags, "b", "default")
+        if cmd == "set-buffer":
+            text = rest[-1]
+        elif rest[0] == "-":
+            text = sys.stdin.buffer.read().decode("utf-8", "replace")
+        else:
+            with open(rest[0], encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        st["buffers"][name] = text
+        return save(sock, st)
+    if cmd == "delete-buffer":
+        st["buffers"].pop(one(flags, "b", "default"), None)
+        return save(sock, st)
+    if cmd == "list-sessions":
+        out.extend(expand(one(flags, "F", "#{session_name}"), {"session_name": n}) for n in st["panes"])
+        return
+    target = one(flags, "t")
+    if cmd in ("has-session", "has"):
+        method(pane(st, target), "size")
+        return
+    p = pane(st, target)
+    if cmd == "kill-session":
+        _close(p)
+        st["panes"] = {k: v for k, v in st["panes"].items() if v != p}
+        return save(sock, st)
+    if cmd in ("send-keys", "send"):
+        if "X" in flags:
+            return
+        if "H" in flags:
+            data = bytes(int(h, 16) for h in rest).decode("utf-8", "replace")
+        elif "l" in flags:
+            data = "".join(rest)
+        else:
+            app = "cursor_keys" in {m["name"] for m in method(p, "modes").get("modes") or []
+                                    if m["set"]}
+            data = "".join(key(k, app) for k in rest)
+        data *= int(one(flags, "N", 1))
+        if data:
+            method(p, "write", {"data": data})
+        return
+    if cmd == "paste-buffer":
+        name = one(flags, "b", "default")
+        text = st["buffers"].get(name, "")
+        if "r" not in flags:
+            text = text.replace("\n", one(flags, "s", "\r"))
+        if "p" in flags and pane_fields(st, p, target)["bracket_paste_flag"] == "1":
+            text = f"\x1b[200~{text}\x1b[201~"
+        if text:
+            method(p, "write", {"data": text})
+        if "d" in flags:
+            st["buffers"].pop(name, None)
+            save(sock, st)
+        return
+    if cmd in ("capture-pane", "capturep"):
+        out.extend(screen_lines(p, "e" in flags, "J" in flags, "S" in flags))
+        return
+    if cmd in ("display-message", "display"):
+        fmt = rest[0] if rest else one(flags, "F", "")
+        out.append(expand(fmt, pane_fields(st, p, target)))
+        return
+    if cmd == "list-panes":
+        out.append(expand(one(flags, "F", "#{pane_pid}"), pane_fields(st, p, target)))
+        return
+    if cmd in ("resize-window", "resize-pane"):
+        size = method(p, "size")
+        method(p, "resize", {"columns": int(one(flags, "x", size["columns"])),
+                             "rows": int(one(flags, "y", size["rows"]))})
+        return
+    if cmd in ("attach-session", "attach"):
+        os.execv(REX_ATTACH, [REX_ATTACH, "--session", p["session_id"], "--block", p["block_id"]])
+    log("UNSUPPORTED", cmd, args)
+
+
+def _close(p):
+    if os.path.exists(os.path.expanduser("~/.cache/rex-omnigent/keep-panes")):
+        return  # debugging: leave dead terminals on screen
+    try:
+        rex("block", "close", "-s", p["session_id"], p["block_id"])
+    except TmuxError as e:
+        log("close failed", e)
+
+
+# -- control mode (the web terminal) -----------------------------------------
+
+def octal(data):
+    return "".join(chr(b) if 32 <= b < 127 and b != 92 else f"\\{b:03o}" for b in data).encode()
+
+
+def set_winsize(fd, columns, rows):
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+
+
+def control_mode(sock, target):
+    """`tmux -C attach`: relay a private rex-attach as %output notifications."""
+    p = pane(load(sock), target)
+    size = method(p, "size")
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.environ.setdefault("TERM", "xterm-256color")
+        os.execv(REX_ATTACH, [REX_ATTACH, "--session", p["session_id"], "--block", p["block_id"],
+                              "--images", "off"])
+    set_winsize(fd, size["columns"], size["rows"])
+    commands, serial = b"", 0
+    try:
+        while True:
+            ready, _, _ = select.select([0, fd], [], [])
+            if fd in ready:
+                try:
+                    data = os.read(fd, 4096)
+                except OSError:
+                    data = b""
+                if not data:
+                    break
+                os.write(1, b"%output %0 " + octal(data) + b"\n")
+            if 0 in ready:
+                chunk = os.read(0, 65536)
+                if not chunk:
+                    break
+                commands += chunk
+                while b"\n" in commands:
+                    line, commands = commands.split(b"\n", 1)
+                    words = line.decode("utf-8", "replace").split()
+                    if not words:
+                        return
+                    serial += 1
+                    if words[0] == "send-keys" and "-H" in words:
+                        os.write(fd, bytes(int(h, 16) for h in words[words.index("-H") + 1:]))
+                    elif words[0] == "refresh-client" and "-C" in words:
+                        columns, rows = re.split("[x,]", words[words.index("-C") + 1])
+                        set_winsize(fd, int(columns), int(rows))
+                    os.write(1, f"%begin 0 {serial} 1\n%end 0 {serial} 1\n".encode())
+    finally:
+        try:
+            os.kill(pid, 1)
+        except OSError:
+            pass
+        os.write(1, b"%exit\n")
+
+
+def main(argv):
+    if argv[:1] == ["__exec"]:
+        exec_spec(argv[1])
+    sock, control, i = None, False, 0
+    while i < len(argv) and argv[i].startswith("-"):
+        a = argv[i]
+        if a == "-V":
+            print("tmux 3.5a")
+            return 0
+        if a in ("-S", "-f", "-L"):
+            if a != "-f":
+                sock = argv[i + 1]
+            i += 2
+            continue
+        control = control or a in ("-C", "-CC")
+        i += 1
+    rest = argv[i:]
+    log("argv", sock, *[a if len(a) < 200 else a[:200] + "..." for a in rest])
+    if not rest:
+        return 0
+    if sock is None:
+        sock = os.path.join(os.environ.get("TMPDIR", "/var/tmp"), f"rex-tmux-{os.getuid()}.sock")
+    try:
+        if control:
+            flags, _ = getopt(rest[1:], "tf")
+            control_mode(sock, one(flags, "t"))
+            return 0
+        commands, current = [], []
+        for a in rest:
+            if a == ";":
+                commands.append(current)
+                current = []
+            else:
+                # tmux strips one backslash from a trailing "\\;".
+                current.append(a[:-2] + ";" if a.endswith("\\;") else a)
+        commands.append(current)
+        out = []
+        for command in filter(None, commands):
+            run_command(sock, command, out)
+        if out:
+            sys.stdout.write("\n".join(out) + "\n")
+        return 0
+    except (TmuxError, subprocess.TimeoutExpired, OSError) as e:
+        log("error", e)
+        sys.stderr.write(f"{e}\n")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
