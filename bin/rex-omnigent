@@ -10,6 +10,7 @@
 
 Tabs open in the Rex session "omnigent" (REX_OMNIGENT_TABS) and never take focus.
 The server is REX_OMNIGENT_SERVER, else `server:` in ~/.omnigent/config.yaml.
+If it needs a login, sign in once with `omni login URL`.
 """
 import fcntl
 import json
@@ -29,11 +30,19 @@ TABS = os.environ.get("REX_OMNIGENT_TABS", "omnigent")
 INTERVAL = float(os.environ.get("REX_OMNIGENT_INTERVAL", "5"))
 FRESH = 600          # a session first noticed this long after its creation gets no tab
 OFFLINE_POLLS = 12   # polls with the runner offline before its tab is closed
+SLOW = 6             # polls between looks at a session long offline, or at a quiet tab
+# Settings a tab and the service must share with whoever set them. Never the login token.
+SETTINGS = ("REX_OMNIGENT_SERVER", "REX_OMNIGENT_TABS", "REX_OMNIGENT_INTERVAL",
+            "OMNIGENT_CONFIG_HOME", "OMNIGENT_DATA_DIR")
 UNIT = f"{HOME}/.config/systemd/user/rex-omnigent.service"
 
 
 class Gone(Exception):
     pass
+
+
+def settings():
+    return [f"{name}={os.environ[name]}" for name in SETTINGS if os.environ.get(name)]
 
 
 def tool(name, *fallbacks):
@@ -58,13 +67,34 @@ def server_url():
     return url.rstrip("/")
 
 
-def get(url, path):
+def login(url):
+    """The token `omni login` stored for this server, if it still holds. Read every time,
+    because Omnigent's host renews it."""
+    token = os.environ.get("OMNIGENT_REMOTE_AUTH_TOKEN", "").strip()
+    if token:
+        return token
+    path = os.path.join(os.environ.get("OMNIGENT_DATA_DIR") or f"{HOME}/.omnigent", "auth_tokens.json")
     try:
-        with urllib.request.urlopen(url + path, timeout=15) as r:
+        with open(path) as f:
+            entry = json.load(f)[url]
+        return entry["token"] if entry["expires_at"] > time.time() else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def get(url, path):
+    request = urllib.request.Request(url + path)
+    token = login(url)
+    if token:
+        request.add_unredirected_header("Authorization", f"Bearer {token}")  # for this server only
+    try:
+        with urllib.request.urlopen(request, timeout=15) as r:
             return json.load(r)
     except urllib.error.HTTPError as e:
         if e.code == 404:
             raise Gone(path)
+        if e.code == 401:
+            raise OSError(f"not signed in to {url}; run `omni login {url}`")
         raise
 
 
@@ -111,7 +141,8 @@ def rex(*args):
 def open_tab(session_id, label):
     """Create the tab without focusing it. Returns where it is."""
     block = {"flavor": "com.superlogical.terminal.shell", "label": label, "options": {
-        "command": [sys.executable, os.path.realpath(__file__), "view", session_id],
+        # Rex starts it in a fresh login environment.
+        "command": ["/usr/bin/env", *settings(), sys.executable, os.path.realpath(__file__), "view", session_id],
         # Close when the viewer exits, even at once: no dead tabs.
         "exit": {"on_completion": True, "quick_exit_threshold_ms": 0},
     }}
@@ -132,6 +163,17 @@ def close_tab(tab):
         pass  # already closed by the viewer exiting, or by the user
 
 
+def tab_open(tab):
+    """Whether the tab still exists, in whichever session the user moved it to."""
+    try:
+        blocks = rex("block", "ls", "-s", tab["block"], "--json").get("blocks", [])
+    except OSError as e:
+        if "not found" in str(e):
+            return False
+        raise
+    return any(b["block_id"] == tab["block"] for b in blocks)
+
+
 # -- watching ----------------------------------------------------------------
 
 def load_state():
@@ -150,7 +192,10 @@ def save_state(state):
 
 
 def poll(url, state, now=None):
-    """One pass. `seen` maps a session id to its tab, or to null if it never gets one."""
+    """One pass. `seen` maps a session id to its tab, or to null if it gets no tab (again).
+
+    A tab closes by itself when its session loses its runner, so one that is gone when
+    the session is back was not closed by the user, and is opened again."""
     now = now or time.time()
     current = {s["id"]: s for s in sessions(url)}
     paused = os.path.exists(OFF_FILE)
@@ -166,7 +211,7 @@ def poll(url, state, now=None):
         if paused or now - s["created_at"] > FRESH:
             seen[i] = None
         elif runner_online(url, s):  # else: still starting, look again next poll
-            seen[i] = open_tab(i, title(url, s))
+            seen[i] = {**open_tab(i, title(url, s)), "runner": s.get("runner_id")}
             print(f"opened a tab for {i}", flush=True)
         else:
             continue
@@ -180,14 +225,30 @@ def poll(url, state, now=None):
                 s = get(url, f"/v1/sessions/{i}")
             except Gone:
                 s = None
-        ended = s is None or s.get("archived")
-        if not ended:
-            tab["offline"] = 0 if runner_online(url, s) else tab.get("offline", 0) + 1
-            ended = tab["offline"] >= OFFLINE_POLLS
-        if ended:
+        offline = tab.get("offline", 0)
+        if s is None or s.get("archived"):
             close_tab(tab)
             seen[i] = None
             print(f"closed the tab for ended session {i}", flush=True)
+        elif offline >= OFFLINE_POLLS and offline % SLOW:
+            tab["offline"] += 1  # offline for long: ask about it less often
+        elif not runner_online(url, s):
+            tab["offline"] = offline + 1
+            if tab["offline"] == OFFLINE_POLLS:
+                close_tab(tab)
+                print(f"closed the tab for offline session {i}", flush=True)
+        else:
+            lost = offline or tab.get("runner", s.get("runner_id")) != s.get("runner_id")
+            tab.update(offline=0, runner=s.get("runner_id"), polls=tab.get("polls", 0) + 1)
+            if not lost and tab["polls"] % SLOW:
+                continue
+            if tab_open(tab):
+                continue
+            if lost:
+                seen[i] = {**open_tab(i, title(url, s)), "runner": s.get("runner_id")}
+                print(f"opened the tab for {i} again", flush=True)
+            else:
+                seen[i] = None  # the user closed it
     save_state(state)
     return state
 
@@ -205,13 +266,21 @@ def lock():
 def watch(forever=True):
     held = lock()  # noqa: F841 - held until exit
     url = server_url()
-    state = load_state()
+    state, said = load_state(), None
     while True:
         try:
-            state = poll(url, state)
+            state, problem = poll(url, state), None
         except (OSError, ValueError, KeyError, subprocess.TimeoutExpired, Gone) as e:
-            print(f"rex-omnigent: {e}", file=sys.stderr, flush=True)
-            state = load_state()
+            state, problem = load_state(), str(e)
+            # The server may have been away, which closes tabs too.
+            for tab in (state or {}).get("seen", {}).values():
+                if tab:
+                    tab["offline"] = tab.get("offline", 0) or 1
+            if state:
+                save_state(state)
+        if problem and problem != said:
+            print(f"rex-omnigent: {problem}", file=sys.stderr, flush=True)
+        said = problem
         if not forever:
             return
         time.sleep(INTERVAL)
@@ -250,13 +319,14 @@ def enable():
     with open(script, "rb") as f:
         import hashlib
         digest = hashlib.sha256(f.read()).hexdigest()[:12]
+    kept = "".join(f'Environment="{s.replace("%", "%%")}"\n' for s in settings())
     unit = f"""[Unit]
 Description=A Rex tab for every new Omnigent session (rex-omnigent {digest})
 After=omnigent-server.service rex.service
 
 [Service]
 Environment="PATH={path}"
-ExecStart={sys.executable} {script} run
+{kept}ExecStart={sys.executable} {script} run
 Restart=always
 RestartSec=10s
 

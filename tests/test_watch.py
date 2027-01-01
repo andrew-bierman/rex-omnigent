@@ -2,9 +2,11 @@
 import atexit
 import importlib.machinery
 import importlib.util
+import json
 import os
 import shutil
 import tempfile
+import time
 import unittest
 
 os.environ["XDG_STATE_HOME"] = scratch = tempfile.mkdtemp(dir=os.path.expanduser("~/.cache"), prefix="rex-omnigent-test-")
@@ -27,6 +29,8 @@ class Watch(unittest.TestCase):
         ro.title = lambda url, s: s["id"]
         ro.open_tab = lambda i, label: self.opened.append(i) or {"session": "s", "block": i}
         ro.close_tab = lambda tab: self.closed.append(tab["block"])
+        self.gone = False
+        ro.tab_open = lambda tab: not self.gone
         ro.get = self.missing
         if os.path.exists(ro.OFF_FILE):
             os.unlink(ro.OFF_FILE)
@@ -78,6 +82,55 @@ class Watch(unittest.TestCase):
             state = self.poll(state)
         self.assertEqual(self.closed, ["a", "b"])
         self.assertEqual(self.opened, ["a", "b"])
+
+    def polls(self, state, count):
+        for _ in range(count):
+            state = self.poll(state)
+        return state
+
+    def opened_a(self):
+        self.listed = []
+        state = self.poll(None)
+        self.listed, self.online = [session("a")], {"a"}
+        return self.poll(state)
+
+    def test_a_session_that_comes_back_gets_its_tab_back(self):
+        for away in (1, ro.OFFLINE_POLLS + 1):
+            self.opened = []
+            state = self.opened_a()
+            self.online, self.gone = set(), True
+            state = self.polls(state, away)
+            self.online = {"a"}
+            state = self.polls(state, ro.SLOW)
+            self.assertEqual(self.opened, ["a", "a"], away)
+            self.gone = False
+
+    def test_a_runner_replaced_between_polls_counts_as_coming_back(self):
+        state = self.opened_a()
+        self.listed[0]["runner_id"], self.gone = "another", True
+        self.poll(state)
+        self.assertEqual(self.opened, ["a", "a"])
+
+    def test_a_tab_the_user_closed_stays_closed(self):
+        state = self.opened_a()
+        self.gone = True
+        state = self.polls(state, ro.SLOW)
+        self.online = set()
+        state = self.polls(state, 2)
+        self.online = {"a"}
+        self.polls(state, 2)
+        self.assertEqual(self.opened, ["a"])
+
+    def test_sends_the_stored_login_only_while_it_holds(self):
+        with tempfile.TemporaryDirectory(dir=scratch) as d:
+            os.environ["OMNIGENT_DATA_DIR"] = d
+            self.addCleanup(os.environ.pop, "OMNIGENT_DATA_DIR")
+            self.assertIsNone(ro.login("https://x"))
+            for left, token in ((60, "t"), (-60, None)):
+                with open(f"{d}/auth_tokens.json", "w") as f:
+                    json.dump({"https://x": {"token": "t", "expires_at": time.time() + left}}, f)
+                self.assertEqual(ro.login("https://x"), token)
+                self.assertIsNone(ro.login("https://y"))
 
 
 if __name__ == "__main__":
