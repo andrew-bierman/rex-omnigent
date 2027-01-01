@@ -21,9 +21,11 @@ With [Amber](https://github.com/rawnly/amber), add to your plugin list:
 { "andrew-bierman/rex-omnigent", main = "rex_omnigent", version = "v0.2.0" },
 ```
 
-then start the watcher once:
+then install it and start the watcher once:
 
 ```sh
+rex config reload
+~/.local/share/rex/amber/bin/amber install   # just `amber install` with Homebrew
 ~/.local/share/rex/plugins/andrew-bierman/rex-omnigent/bin/rex-omnigent enable
 ```
 
