@@ -32,6 +32,7 @@ TABS = os.environ.get("REX_OMNIGENT_TABS", "omnigent")
 INTERVAL = float(os.environ.get("REX_OMNIGENT_INTERVAL", "5"))
 FRESH = 600          # a session first noticed this long after its creation gets no tab
 OFFLINE_POLLS = 12   # polls with the runner offline before its tab is closed
+RUNNER_CHECK = 75    # seconds between a tab's looks at which runner its session is on
 SLOW = 6             # polls between looks at a session long offline
 # Settings a tab and the service must share with whoever set them. Never the login token.
 SETTINGS = ("REX_OMNIGENT_SERVER", "REX_OMNIGENT_TABS", "REX_OMNIGENT_INTERVAL",
@@ -40,6 +41,10 @@ UNIT = f"{HOME}/.config/systemd/user/rex-omnigent.service"
 
 
 class Gone(Exception):
+    pass
+
+
+class SignedOut(OSError):
     pass
 
 
@@ -75,9 +80,6 @@ def server_url():
 def login(url):
     """The token `omni login` stored for this server, if it still holds. Read every time,
     because Omnigent's host renews it."""
-    token = os.environ.get("OMNIGENT_REMOTE_AUTH_TOKEN", "").strip()
-    if token:
-        return token
     path = os.path.join(os.environ.get("OMNIGENT_DATA_DIR") or f"{HOME}/.omnigent", "auth_tokens.json")
     try:
         with open(path) as f:
@@ -99,7 +101,7 @@ def get(url, path):
         if e.code == 404:
             raise Gone(path)
         if e.code == 401:
-            raise OSError(f"not signed in to {url}; run `omni login {url}`")
+            raise SignedOut(f"not signed in to {url}; run `omni login {url}`")
         raise
 
 
@@ -143,8 +145,10 @@ def rex(*args):
     return json.loads(p.stdout) if p.stdout.strip() else {}
 
 
-def open_tab(session_id, label):
+def open_tab(session_id, label, instead_of=""):
     """Create the tab without focusing it. Returns where it is."""
+    # Rex may have made the tab although its answer was lost: a retry then gets the same one.
+    key = f"rex-omnigent {session_id} {instead_of}"[:128]
     block = {"flavor": "com.superlogical.terminal.shell", "label": label, "options": {
         # Rex starts it in a fresh login environment.
         "command": ["/usr/bin/env", *settings(), f"REX_OMNIGENT_STATE={STATE_DIR}", sys.executable, os.path.realpath(__file__), "view", session_id],
@@ -154,9 +158,9 @@ def open_tab(session_id, label):
     window = {"window_label": label, "layout": {"block": block}}
     tabs = next((s["session_id"] for s in rex("ls", "--json").get("sessions", []) if s.get("label") == TABS), None)
     if tabs:
-        made = rex("api", "call", "session.new_window", json.dumps({"session_id": tabs, "focus": False, **window}))
+        made = rex("api", "call", "session.new_window", json.dumps({"session_id": tabs, "focus": False, "idempotency_key": key, **window}))
     else:
-        created = rex("api", "call", "session.create", json.dumps({"label": TABS, "initial_windows": [window]}))
+        created = rex("api", "call", "session.create", json.dumps({"label": TABS, "idempotency_key": key, "initial_windows": [window]}))
         tabs, made = created["session_id"], created["initial_windows"][0]
     return {"session": tabs, "block": made["block_ids"][0]}
 
@@ -277,9 +281,13 @@ def follow(url, i, tab, s):
         return {**tab, "offline": offline + 1}
     if not os.path.exists(lost_file(i)):
         return {**tab, "offline": 0}
+    if tab_open(tab):
+        close_tab(tab)
+        if tab_open(tab):
+            raise OSError(f"cannot close the old tab for {i}")
     clear_lost(i)  # first: the new tab may leave its own
     try:
-        tab = open_tab(i, title(url, s))
+        tab = open_tab(i, title(url, s), tab["block"])
     except TROUBLE:
         mark_lost(i)
         raise
@@ -325,10 +333,9 @@ def view(session_id):
         # moving it here. Only join one that is running; this also covers Rex
         # re-running this command when it restores a tab.
         if not session.get("archived") and runner_online(url, session):
-            runner = session["runner_id"]
-            join(url, session)
+            runner = join(url, session)
         session = get(url, f"/v1/sessions/{session_id}")
-        # Still on the runner it was on: the user left.
+        # Still on the runner omni was using: the user left.
         lost = session.get("runner_id") != runner or not runner_online(url, session)
     except Gone:
         return
@@ -336,20 +343,37 @@ def view(session_id):
         if e.code < 500:
             raise
         lost = True  # a proxy in front of a server that is away
-    except (urllib.error.URLError, ConnectionError, TimeoutError):
+    except (urllib.error.URLError, ConnectionError, TimeoutError, SignedOut, ValueError):
         lost = True
     if lost:
         mark_lost(session_id)
 
 
 def join(url, session):
+    """Run omni in the session until it ends. Returns the runner it was last using."""
     local = session.get("workspace") or ""
     omni = tool("omni", f"{HOME}/.local/share/mise/shims/omni", f"{HOME}/.local/bin/omni")
     # `attach` refuses terminal-native sessions (claude, codex, ...).
     verb = "resume" if (session.get("labels") or {}).get("omnigent.wrapper") else "attach"
     signal.signal(signal.SIGINT, lambda *_: None)  # ctrl-c is for omni, which still gets it
-    subprocess.run([omni, verb, session["id"], "--server", url], check=False,
-                   cwd=local if os.path.isdir(local) else HOME)
+    runner = seen = session["runner_id"]
+    child = subprocess.Popen([omni, verb, session["id"], "--server", url],
+                             cwd=local if os.path.isdir(local) else HOME)
+    while True:
+        try:
+            child.wait(RUNNER_CHECK)
+            return runner
+        except subprocess.TimeoutExpired:
+            pass
+        # omni may follow its session to a new runner. It gives up within a minute if it
+        # cannot, so one still there at the next look is the one it uses.
+        try:
+            now = get(url, f"/v1/sessions/{session['id']}").get("runner_id")
+        except TROUBLE:
+            continue
+        if now == seen:
+            runner = now
+        seen = now
 
 
 # -- service and switch ------------------------------------------------------

@@ -15,6 +15,7 @@ path = os.path.join(os.path.dirname(__file__), "..", "bin", "rex-omnigent")
 loader = importlib.machinery.SourceFileLoader("ro", path)
 ro = importlib.util.module_from_spec(importlib.util.spec_from_loader("ro", loader))
 loader.exec_module(ro)
+JOIN = ro.join
 
 
 def session(i, created=1000, **extra):
@@ -27,14 +28,24 @@ class Watch(unittest.TestCase):
         ro.sessions = lambda url: list(self.listed)
         ro.runner_online = lambda url, s: s["id"] in self.online
         ro.title = lambda url, s: s["id"]
-        ro.open_tab = lambda i, label: self.opened.append(i) or {"session": "s", "block": i}
-        ro.close_tab = lambda tab: self.closed.append(tab["block"])
-        self.gone = False
-        ro.tab_open = lambda tab: not self.gone
+        ro.open_tab = self.open
+        ro.close_tab = self.close
+        self.gone, self.shut = False, set()
+        ro.tab_open = lambda tab: not self.gone and tab["block"] not in self.shut
         shutil.rmtree(f"{ro.STATE_DIR}/lost", ignore_errors=True)
         ro.get = self.missing
         if os.path.exists(ro.OFF_FILE):
             os.unlink(ro.OFF_FILE)
+
+    def open(self, i, label, instead_of=""):
+        self.opened.append(i)
+        self.gone = False
+        self.shut.discard(i)
+        return {"session": "s", "block": i}
+
+    def close(self, tab):
+        self.closed.append(tab["block"])
+        self.shut.add(tab["block"])
 
     def missing(self, url, path):
         raise ro.Gone(path)
@@ -152,7 +163,7 @@ class Watch(unittest.TestCase):
             if isinstance(s, Exception):
                 raise s
             return s
-        ro.get, ro.join = get, lambda url, s: None
+        ro.get, ro.join = get, lambda url, s: s["runner_id"]
         ro.runner_online = lambda url, s: s["on"]
         ro.view("a")
         return os.path.exists(ro.lost_file("a"))
@@ -166,7 +177,34 @@ class Watch(unittest.TestCase):
         ro.clear_lost("a")
         self.assertTrue(self.view(up, ro.urllib.error.URLError("refused")))
         ro.clear_lost("a")
+        self.assertTrue(self.view(ro.SignedOut("401"), None))
+        ro.clear_lost("a")
         self.assertFalse(self.view(up, ro.Gone("a")))
+
+    def test_an_old_tab_still_there_is_closed_before_a_new_one_opens(self):
+        state = self.opened_a()
+        ro.mark_lost("a")
+        self.poll(state)
+        self.assertEqual((self.closed, self.opened), (["a"], ["a", "a"]))
+
+    def test_a_tab_follows_its_session_to_a_runner_that_stays(self):
+        waits, runners = [], ["r2", "r2", "r3"]
+
+        class Child:
+            def __init__(self, *a, **k):
+                pass
+
+            def wait(self, timeout):
+                waits.append(timeout)
+                if len(waits) <= 3:
+                    raise ro.subprocess.TimeoutExpired("omni", timeout)
+        real = ro.subprocess.Popen, ro.signal.signal
+        ro.subprocess.Popen, ro.signal.signal = Child, lambda *a: None
+        try:
+            ro.get = lambda url, path: {"runner_id": runners.pop(0)}
+            self.assertEqual(JOIN("u", session("a")), "r2")
+        finally:
+            ro.subprocess.Popen, ro.signal.signal = real
 
     def test_sends_the_stored_login_only_while_it_holds(self):
         with tempfile.TemporaryDirectory(dir=scratch) as d:
