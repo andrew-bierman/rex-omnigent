@@ -65,7 +65,7 @@ With [omnigent-tui](https://github.com/andrew-bierman/omnigent-tui) installed, t
 | Action | `rex do` name |
 | --- | --- |
 | Omnigent: Board | `omnigent_board` (`project=NAME`) |
-| Omnigent: Sessions, Inbox, Workflows, Hosts, Usage | `omnigent_sessions`, `omnigent_inbox`, `omnigent_workflows`, `omnigent_hosts`, `omnigent_usage` |
+| Omnigent: Sessions, Inbox, Workflows, Hosts, Usage, Settings | `omnigent_sessions`, `omnigent_inbox`, `omnigent_workflows`, `omnigent_hosts`, `omnigent_usage`, `omnigent_settings` |
 | Omnigent: Session Details | `omnigent_session` (`id=SESSION`, or pick one) |
 | Omnigent: Board Beside This Pane | `omnigent_layout_board_beside` |
 | Omnigent: Overview Tab (sessions, board and inbox) | `omnigent_layout_overview` |

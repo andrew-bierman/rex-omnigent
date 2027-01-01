@@ -26,7 +26,7 @@ V.defaults = {
   },
 }
 
-V.views = { "board", "sessions", "inbox", "workflows", "hosts", "usage" }
+V.views = { "board", "sessions", "inbox", "workflows", "hosts", "usage", "settings" }
 
 -- Rex's server may have a shorter PATH than a login shell, so look where installers put things.
 local FIND = [[PATH="$PATH:$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.local/share/mise/shims:/opt/homebrew/bin:/usr/local/bin"
