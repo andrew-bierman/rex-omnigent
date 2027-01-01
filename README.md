@@ -50,7 +50,7 @@ Sessions started while it is off do not get a tab later. No keys are bound.
 | --- | --- |
 | First start | Existing sessions get no tab |
 | New session, any host | One tab, once its runner is online |
-| You close a tab | The agent keeps running; the tab stays closed, unless the session stops within about 30 seconds and returns |
+| You close a tab | The agent keeps running; the tab does not come back |
 | A session stops and later comes back, for example after a restart | Its tab closes, then opens again |
 | Watcher or machine restarts | No duplicate tabs |
 | Session stopped for a minute, deleted or archived | Its tab closes |

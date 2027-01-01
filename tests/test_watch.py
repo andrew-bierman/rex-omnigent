@@ -31,6 +31,7 @@ class Watch(unittest.TestCase):
         ro.close_tab = lambda tab: self.closed.append(tab["block"])
         self.gone = False
         ro.tab_open = lambda tab: not self.gone
+        shutil.rmtree(f"{ro.STATE_DIR}/lost", ignore_errors=True)
         ro.get = self.missing
         if os.path.exists(ro.OFF_FILE):
             os.unlink(ro.OFF_FILE)
@@ -94,32 +95,78 @@ class Watch(unittest.TestCase):
         self.listed, self.online = [session("a")], {"a"}
         return self.poll(state)
 
-    def test_a_session_that_comes_back_gets_its_tab_back(self):
-        for away in (1, ro.OFFLINE_POLLS + 1):
+    def test_a_session_that_comes_back_gets_its_tab_back_once(self):
+        for away in (0, 1, ro.OFFLINE_POLLS * 3 + 1):
             self.opened = []
             state = self.opened_a()
-            self.online, self.gone = set(), True
+            self.online = set()
+            ro.mark_lost("a")
             state = self.polls(state, away)
             self.online = {"a"}
-            state = self.polls(state, ro.SLOW)
+            self.polls(state, ro.SLOW * 2)
             self.assertEqual(self.opened, ["a", "a"], away)
-            self.gone = False
 
-    def test_a_runner_replaced_between_polls_counts_as_coming_back(self):
+    def test_a_viewer_still_waiting_is_closed_and_comes_back(self):
         state = self.opened_a()
-        self.listed[0]["runner_id"], self.gone = "another", True
-        self.poll(state)
+        self.online = set()
+        state = self.polls(state, ro.OFFLINE_POLLS)
+        self.assertEqual(self.closed, ["a"])
+        self.online = {"a"}
+        self.polls(state, ro.SLOW)
         self.assertEqual(self.opened, ["a", "a"])
 
     def test_a_tab_the_user_closed_stays_closed(self):
         state = self.opened_a()
         self.gone = True
-        state = self.polls(state, ro.SLOW)
-        self.online = set()
-        state = self.polls(state, 2)
-        self.online = {"a"}
-        self.polls(state, 2)
+        for away in (2, ro.OFFLINE_POLLS + 1):
+            self.online = set()
+            state = self.polls(state, away)
+            self.online = {"a"}
+            state = self.polls(state, ro.SLOW)
         self.assertEqual(self.opened, ["a"])
+
+    def test_one_failing_session_does_not_reopen_another_twice(self):
+        state = self.opened_a()
+        self.listed.append(session("b"))
+        self.online = {"a", "b"}
+        state = self.poll(state)
+        ro.mark_lost("a")
+
+        def online(url, s):
+            if s["id"] == "b":
+                raise OSError("500")
+            return True
+        ro.runner_online = online
+        for _ in range(3):
+            with self.assertRaises(OSError):
+                self.poll(ro.load_state())
+        self.assertEqual(self.opened, ["a", "b", "a"])
+
+    def view(self, before, after):
+        """What a tab notes when its session reads `before`, then `after` once omni exits."""
+        reads = [before, after]
+        ro.server_url = lambda: "u"
+
+        def get(url, path):
+            s = reads.pop(0)
+            if isinstance(s, Exception):
+                raise s
+            return s
+        ro.get, ro.join = get, lambda url, s: None
+        ro.runner_online = lambda url, s: s["on"]
+        ro.view("a")
+        return os.path.exists(ro.lost_file("a"))
+
+    def test_a_tab_tells_a_lost_session_from_the_user_leaving(self):
+        up = {**session("a"), "on": True}
+        self.assertFalse(self.view(up, up))
+        self.assertTrue(self.view(up, {**up, "on": False}))
+        ro.clear_lost("a")
+        self.assertTrue(self.view(up, {**up, "runner_id": "another"}))
+        ro.clear_lost("a")
+        self.assertTrue(self.view(up, ro.urllib.error.URLError("refused")))
+        ro.clear_lost("a")
+        self.assertFalse(self.view(up, ro.Gone("a")))
 
     def test_sends_the_stored_login_only_while_it_holds(self):
         with tempfile.TemporaryDirectory(dir=scratch) as d:
