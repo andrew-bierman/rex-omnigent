@@ -13,6 +13,7 @@ The server is REX_OMNIGENT_SERVER, else `server:` in ~/.omnigent/config.yaml.
 If it needs a login, sign in once with `omni login URL`.
 """
 import fcntl
+import http.client
 import json
 import os
 import re
@@ -48,7 +49,8 @@ class SignedOut(OSError):
     pass
 
 
-TROUBLE = (OSError, ValueError, KeyError, subprocess.TimeoutExpired, Gone)  # try again next poll
+# Try again next poll.
+TROUBLE = (OSError, ValueError, KeyError, http.client.HTTPException, subprocess.TimeoutExpired, Gone)
 
 
 def settings():
@@ -291,6 +293,8 @@ def follow(url, i, tab, s):
     except TROUBLE:
         mark_lost(i)
         raise
+    if not tab_open(tab):
+        mark_lost(i)  # a retry was given the tab of the first try, and that has ended
     print(f"opened the tab for {i} again", flush=True)
     return tab
 
@@ -343,7 +347,8 @@ def view(session_id):
         if e.code < 500:
             raise
         lost = True  # a proxy in front of a server that is away
-    except (urllib.error.URLError, ConnectionError, TimeoutError, SignedOut, ValueError):
+    except (urllib.error.URLError, ConnectionError, TimeoutError, SignedOut, ValueError,
+            http.client.HTTPException):
         lost = True
     if lost:
         mark_lost(session_id)
