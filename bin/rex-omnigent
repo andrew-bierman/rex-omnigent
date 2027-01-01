@@ -388,6 +388,8 @@ def systemctl(*args):
 
 
 def enable():
+    if not shutil.which("systemctl"):
+        raise SystemExit("rex-omnigent: the service needs systemd; keep `rex-omnigent run` running some other way")
     path = f"{HOME}/.local/share/mise/shims:{HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin"
     script = os.path.realpath(__file__)
     with open(script, "rb") as f:
